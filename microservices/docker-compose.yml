@@ -1,0 +1,323 @@
+version: '3.8'
+
+services:
+
+  # ================================================================
+  # DATABASE LAYER
+  # ================================================================
+
+  db-mysql:
+    image: mysql:8.0
+    container_name: kantin-mysql
+    env_file: .env
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: kantin_main
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    networks:
+      - kantin-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  db-mongo:
+    image: mongo:6.0
+    container_name: kantin-mongodb
+    env_file: .env
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+      MONGO_INITDB_DATABASE: kantin_menu
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - kantin-network
+    restart: unless-stopped
+    healthcheck:
+      test: [
+        "CMD",
+        "mongosh",
+        "--username",
+        "${MONGO_USER}",
+        "--password",
+        "${MONGO_PASSWORD}",
+        "--authenticationDatabase",
+        "admin",
+        "--eval",
+        "db.adminCommand('ping')"
+      ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ================================================================
+  # MICROSERVICES
+  # ================================================================
+
+  user-service:
+    build:
+      context: ./user-service
+      dockerfile: Dockerfile
+    container_name: user-service
+    env_file: .env
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://db-mysql:3306/kantin_user
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+    depends_on:
+      db-mysql:
+        condition: service_healthy
+    networks:
+      - kantin-network
+    restart: unless-stopped
+
+  menu-service:
+    build:
+      context: ./menu-service
+      dockerfile: Dockerfile
+    container_name: menu-service
+    env_file: .env
+    environment:
+      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@db-mongo:27017/kantin_menu?authSource=admin
+    depends_on:
+      db-mongo:
+        condition: service_healthy
+    networks:
+      - kantin-network
+    restart: unless-stopped
+
+  order-service:
+    build:
+      context: ./order-service
+      dockerfile: Dockerfile
+    container_name: order-service
+    env_file: .env
+    environment:
+      DB_HOST: db-mysql
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      DB_NAME: kantin_order
+    depends_on:
+      db-mysql:
+        condition: service_healthy
+    networks:
+      - kantin-network
+    restart: unless-stopped
+
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    container_name: payment-service
+    env_file: .env
+    environment:
+      DB_HOST: db-mysql
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      DB_NAME: kantin_payment
+      MIDTRANS_SERVER_KEY: ${MIDTRANS_SERVER_KEY}
+    depends_on:
+      db-mysql:
+        condition: service_healthy
+    networks:
+      - kantin-network
+    restart: unless-stopped
+
+  # ================================================================
+  # API GATEWAY
+  # ================================================================
+
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile
+    container_name: api-gateway
+    env_file: .env
+    environment:
+      PORT: 3000
+      USER_SERVICE_URL: http://user-service:8081
+      MENU_SERVICE_URL: http://menu-service:8082
+      ORDER_SERVICE_URL: http://order-service:8083
+      PAYMENT_SERVICE_URL: http://payment-service:8084
+    ports:
+      - "3333:3000"
+    depends_on:
+      - user-service
+      - menu-service
+      - order-service
+      - payment-service
+    networks:
+      - kantin-network
+    restart: unless-stopped
+
+# ================================================================
+# VOLUMES
+# ================================================================
+
+volumes:
+  mysql_data:
+    driver: local
+
+  mongo_data:
+    driver: local
+
+# ================================================================
+# NETWORKS
+# ================================================================
+
+networks:
+  kantin-network:
+    driver: bridge
+
+# ================================================================
+# DOKUMENTASI LENGKAP
+# ================================================================
+#
+# ----------------------------------------------------------------
+# CARA MENJALANKAN
+# ----------------------------------------------------------------
+#
+#   Pertama kali:
+#     1. cp .env.example .env    → salin template env
+#     2. nano .env               → isi semua password & key
+#     3. docker compose up --build
+#
+#   Selanjutnya (tanpa rebuild):
+#     docker compose up
+#
+#   Cek status semua container:
+#     docker compose ps
+#
+#   Lihat log salah satu service:
+#     docker compose logs -f user-service
+#
+#   Matikan semua service (data tetap aman):
+#     docker compose down
+#
+#   Reset total — hapus semua data database (HATI-HATI):
+#     docker compose down -v
+#     docker compose up --build
+#
+# ----------------------------------------------------------------
+# VOLUMES — PENJELASAN LENGKAP
+# ----------------------------------------------------------------
+#
+# Named Volume (mysql_data, mongo_data)
+# ──────────────────────────────────────
+#   Named volume adalah folder yang dikelola Docker di mesin host.
+#   Lokasinya: /var/lib/docker/volumes/<nama_volume>/_data
+#
+#   Tujuan: agar data database TIDAK HILANG saat container di-restart
+#   atau dihapus. Tanpa volume, setiap container baru = database kosong.
+#
+#   Volume TIDAK terhapus oleh: docker compose down
+#   Volume BARU terhapus oleh : docker compose down -v  (flag -v)
+#
+#   mysql_data → dipasang ke /var/lib/mysql  (folder data MySQL)
+#   mongo_data → dipasang ke /data/db        (folder data MongoDB)
+#
+#
+# Init Script: ./init-db.sql → /docker-entrypoint-initdb.d/init-db.sql
+# ──────────────────────────────────────────────────────────────────────
+#   MySQL image punya fitur bawaan: semua file .sql di dalam folder
+#   /docker-entrypoint-initdb.d/ akan OTOMATIS dijalankan saat
+#   MySQL pertama kali start dan mysql_data masih kosong.
+#
+#   Kita gunakan fitur ini untuk membuat 3 database sekaligus:
+#     - kantin_user    → untuk User Service (Spring Boot)
+#     - kantin_order   → untuk Order Service (Go/Gin)
+#     - kantin_payment → untuk Payment Service (Express.js)
+#
+#   Mengapa perlu ini?
+#     MYSQL_DATABASE di environment hanya bisa membuat 1 database.
+#     Kita punya 3 service dengan database masing-masing, sehingga
+#     perlu cara otomatis untuk membuat semuanya sekaligus.
+#
+#   Kapan script ini berjalan?
+#     ✅ Berjalan  : saat pertama kali up, mysql_data masih kosong
+#     ❌ Tidak jalan: jika mysql_data sudah ada (container pernah jalan)
+#
+#   Jika ingin menjalankan ulang init script:
+#     docker compose down -v   ← hapus volume (data hilang semua!)
+#     docker compose up --build
+#
+#
+# Perbedaan MySQL vs MongoDB soal init:
+#   MySQL  → butuh init-db.sql karena MYSQL_DATABASE hanya buat 1 DB.
+#             kita buat 3 database (user, order, payment) via script.
+#   MongoDB → cukup MONGO_INITDB_DATABASE, hanya butuh 1 database (menu).
+#             tidak perlu init script tambahan.
+#
+# ----------------------------------------------------------------
+# HEALTHCHECK — PENJELASAN LENGKAP
+# ----------------------------------------------------------------
+#
+# Masalah tanpa healthcheck:
+#   depends_on hanya menunggu container START, bukan sampai
+#   database benar-benar siap menerima koneksi. MySQL dan MongoDB
+#   butuh beberapa detik inisialisasi setelah container jalan.
+#   Akibatnya: Spring Boot / Go langsung crash saat coba konek ke DB.
+#
+# Solusi: healthcheck + condition: service_healthy
+#   Docker akan terus menjalankan perintah "test" setiap interval.
+#   Service lain (user-service, order-service, dst) baru diizinkan
+#   start setelah status healthcheck berubah menjadi HEALTHY.
+#
+# Field healthcheck:
+#   test         → perintah pengecekan. Jika exit code 0 = sehat.
+#                  MySQL  : mysqladmin ping (cek apakah MySQL merespons)
+#                  MongoDB: mongosh --eval db.adminCommand('ping')
+#   interval     → ulangi pengecekan setiap 10 detik
+#   timeout      → jika tidak ada respons dalam 5 detik = gagal
+#   retries      → setelah 5 kali gagal berturut = status UNHEALTHY
+#   start_period → 30 detik pertama: kegagalan tidak dihitung.
+#                  Memberi waktu MySQL/Mongo untuk inisialisasi awal.
+#
+# ----------------------------------------------------------------
+# NETWORKS — PENJELASAN
+# ----------------------------------------------------------------
+#
+# kantin-network adalah jaringan virtual internal Docker (bridge).
+# Semua container yang terdaftar di network ini bisa saling
+# berkomunikasi menggunakan nama container sebagai hostname.
+#
+# Docker menjalankan DNS internal, sehingga:
+#   "db-mysql"       → otomatis resolve ke IP container db-mysql
+#   "user-service"   → otomatis resolve ke IP container user-service
+#   dst.
+#
+# Contoh nyata:
+#   order-service konek ke DB cukup dengan host "db-mysql:3306"
+#   api-gateway routing ke user-service via "http://user-service:8081"
+#
+# Port internal service (8081, 8082, 8083, 8084) TIDAK dibuka ke host.
+# Hanya api-gateway (3000) yang terbuka ke luar.
+# Ini menjaga agar service hanya bisa diakses lewat gateway.
+#
+# ----------------------------------------------------------------
+# PETA DATABASE PER SERVICE
+# ----------------------------------------------------------------
+#
+#   Service          Database Engine   Nama Database
+#   ─────────────    ───────────────   ─────────────────
+#   user-service     MySQL             kantin_user
+#   menu-service     MongoDB           kantin_menu
+#   order-service    MySQL             kantin_order
+#   payment-service  MySQL             kantin_payment
+#
+#   kantin_user, kantin_order, kantin_payment → dibuat oleh init-db.sql
+#   kantin_menu → dibuat otomatis oleh MONGO_INITDB_DATABASE
+#   kantin_main → dibuat otomatis oleh MYSQL_DATABASE (tidak dipakai service)
+#
